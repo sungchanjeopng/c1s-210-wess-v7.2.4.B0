@@ -1,0 +1,218 @@
+================================================================================
+c1s-210 Dual Channel Conversion Log
+Date: 2026-02-03
+================================================================================
+
+1. PROJECT OVERVIEW
+================================================================================
+- Project: c1s-210 ultrasonic level measurement
+- MCU: 8051 (C8051F120)
+- Goal: Convert single-channel to dual-channel system
+  * CH1 (APP_CH_1=0): Normal measurement WITHOUT auto gain (user-configured gain)
+  * CH2 (APP_CH_2=1): Measurement WITH auto gain (automatically optimized gain)
+- Memory constraint: Limited XDATA, use MRAM for CH2 data storage
+- Display/Communication: CH1 values only (no dual output)
+
+
+2. KEY CHANGES SUMMARY
+================================================================================
+
+[sys_def.h] - Channel definitions added
+--------------------------------------------------------------------------------
+// Channel definitions
+#define APP_CH_1    0
+#define APP_CH_2    1
+#define APP_CH_MAX  2
+
+
+[mem_main.h] - CH2 MRAM address range added
+--------------------------------------------------------------------------------
+//***** MRAM CH2 Echo Data *****  // CH2 ADC Data (380001 ~ 382200)
+#define  M_ADDR_CH2_ADC_START     380001
+#define  M_ADDR_CH2_ADC_END       382200
+
+
+[adc_main.h] - Changed from 2D to 1D array, added MRAM access functions
+--------------------------------------------------------------------------------
+extern U08 gAd_data[ADC_DATA_MAX];  // CH1: XDATA, CH2: MRAM
+
+// CH2 MRAM Access Functions
+extern U08  ADC_GetData(U08 ch, U16 idx);
+extern void ADC_SetData(U08 ch, U16 idx, U08 val);
+extern void ADC_CopyToMRAM(void);
+extern void ADC_LoadFromMRAM(void);
+
+
+[adc_main.c] - Complete rewrite for MRAM-based CH2 storage
+--------------------------------------------------------------------------------
+U08 gAd_data[ADC_DATA_MAX];     // CH1: XDATA, CH2: MRAM
+
+// Get ADC data (CH1: from XDATA, CH2: from MRAM)
+U08 ADC_GetData(U08 ch, U16 idx)
+{
+    if(ch == APP_CH_1)
+        return gAd_data[idx];
+    else
+        return MEM_ReadByte(MEM_MRAM, M_ADDR_CH2_ADC_START + idx);
+}
+
+// Set ADC data (CH1: to XDATA, CH2: to MRAM)
+void ADC_SetData(U08 ch, U16 idx, U08 val)
+{
+    if(ch == APP_CH_1)
+        gAd_data[idx] = val;
+    else
+        MEM_WriteByte(MEM_MRAM, M_ADDR_CH2_ADC_START + idx, val);
+}
+
+// Copy gAd_data to MRAM (for CH2)
+void ADC_CopyToMRAM(void)
+{
+    U16 i;
+    for(i=0; i<ADC_DATA_MAX; i++)
+    {
+        MEM_WriteByte(MEM_MRAM, M_ADDR_CH2_ADC_START + i, gAd_data[i]);
+        if((i & 0xFF) == 0) MDB_PrcMain();
+    }
+}
+
+// Load from MRAM to gAd_data (for CH2)
+void ADC_LoadFromMRAM(void)
+{
+    U16 i;
+    for(i=0; i<ADC_DATA_MAX; i++)
+    {
+        gAd_data[i] = MEM_ReadByte(MEM_MRAM, M_ADDR_CH2_ADC_START + i);
+        if((i & 0xFF) == 0) MDB_PrcMain();
+    }
+}
+
+// ADC_PrcEcho() - Added CH2 MRAM copy at end
+void ADC_PrcEcho(U08 ch)
+{
+    // ... ADC capture to gAd_data ...
+
+    // If CH2, copy to MRAM
+    if(ch == APP_CH_2)
+        ADC_CopyToMRAM();
+}
+
+
+[measure_analyze.h] - Struct with per-channel arrays (empty is shared)
+--------------------------------------------------------------------------------
+typedef struct {
+    U08 fEco_chk[APP_CH_MAX];
+    U08 fEco_dtt[APP_CH_MAX];
+    S16 level_mt[APP_CH_MAX];
+    S16 dista_mt[APP_CH_MAX];
+    U16 empty;  // Shared, not per-channel
+    // ... other members arrayed with [APP_CH_MAX]
+} LS_MsANL;
+
+
+[measure_analyze.c] - All functions updated with ch parameter
+--------------------------------------------------------------------------------
+- All gAd_data[ch][i] -> ADC_GetData(ch, i)
+- All gAd_data[ch][i] = val -> ADC_SetData(ch, i, val)
+- MsANL_GetEmpty() - shared (no ch parameter)
+- ANZ_SetEmptyPct() - shared (no ch parameter)
+
+
+[measure_main.h] - Updated function declarations
+--------------------------------------------------------------------------------
+- All measurement functions now take ch parameter
+- Auto gain functions are CH2-fixed (no ch parameter)
+
+
+[measure_main.c] - Dual channel processing loop
+--------------------------------------------------------------------------------
+void MEAS_ProcMain(void)
+{
+    for(ch = 0; ch < APP_CH_MAX; ch++)
+    {
+        MEAS_PrcSub1(ch);
+        MsANL_ProcSignal(ch);
+        // ... per-channel processing
+    }
+}
+
+// Auto gain functions use APP_CH_2 fixed:
+// - MEAS_AutoGain_CalcSlope() -> uses ADC_GetData(APP_CH_2, i)
+// - MEAS_AutoGain_CompareAndUpdate() -> uses ADC_GetData(APP_CH_2, i)
+
+// DSP_SetBuff only for CH1:
+if(gTd_f_en == FALSE && ch == APP_CH_1)
+    DSP_SetBuff(220, gAd_data, 0, MsANL_GetEmpty());
+
+
+[menu_measure.c] - ASF calculation uses CH1 only
+--------------------------------------------------------------------------------
+- gAd_data[APP_CH_1][i] -> ADC_GetData(APP_CH_1, i)
+
+
+[Display/Communication files] - Fixed to APP_CH_1
+--------------------------------------------------------------------------------
+- disp_main.c: Uses APP_CH_1 for display
+- uart_main.c: Uses APP_CH_1 for communication
+- menu_engineer.c: Uses APP_CH_1 for menu display
+- app_main.c: Uses APP_CH_1 for application output
+- dac_main.c: Uses APP_CH_1 for DAC output
+- rly_main.c: Uses APP_CH_1 for relay control
+
+
+3. BUILD ERROR RESOLUTION
+================================================================================
+Original Error:
+  "XDATA ADDRESS SPACE OVERFLOW"
+  - Cause: gAd_data[2][2200] = 4400 bytes exceeded XDATA limit
+
+Solution Applied (Option 3):
+  - Use 1D array gAd_data[2200] for CH1 (in XDATA)
+  - Use MRAM for CH2 data (external memory)
+  - Access via ADC_GetData(ch, i) / ADC_SetData(ch, i, val) functions
+
+
+4. AUTO GAIN ALGORITHM (CH2 Only)
+================================================================================
+Zigzag pattern: offset = ((idx+1)/2) * (1 - 2*(idx&1))
+  -> produces: 0, +1, -1, +2, -2, +3, -3, ...
+
+Slope calculation:
+  slope = max_volt - min_volt (in echo detection range)
+
+Best gain selection:
+  - Test multiple gain values using zigzag pattern
+  - Compare slope values
+  - Select gain with maximum slope
+
+
+5. FILE LIST (Modified)
+================================================================================
+D:\svn server\c1s-210\trunk\_Wess\app\sys_def.h
+D:\svn server\c1s-210\trunk\_Wess\app\mem_main.h
+D:\svn server\c1s-210\trunk\_Wess\bsp\adc_main.h
+D:\svn server\c1s-210\trunk\_Wess\bsp\adc_main.c
+D:\svn server\c1s-210\trunk\_Wess\measure\measure_analyze.h
+D:\svn server\c1s-210\trunk\_Wess\measure\measure_analyze.c
+D:\svn server\c1s-210\trunk\_Wess\measure\measure_main.h
+D:\svn server\c1s-210\trunk\_Wess\measure\measure_main.c
+D:\svn server\c1s-210\trunk\_Wess\menu\menu_measure.c
+D:\svn server\c1s-210\trunk\_Wess\menu\menu_engineer.c
+D:\svn server\c1s-210\trunk\_Wess\disp\disp_main.c
+D:\svn server\c1s-210\trunk\_Wess\app\uart_main.c
+D:\svn server\c1s-210\trunk\_Wess\app\app_main.c
+D:\svn server\c1s-210\trunk\_Wess\bsp\dac_main.c
+D:\svn server\c1s-210\trunk\_Wess\bsp\rly_main.c
+
+
+6. NOTES
+================================================================================
+- CH1: User-configured gain, used for display/communication output
+- CH2: Auto gain, measurement stored in MRAM, not used for output
+- empty value is shared between channels (single value)
+- Same sensor, two measurement cycles with different gain settings
+- Build after all changes to verify no XDATA overflow
+
+================================================================================
+END OF LOG
+================================================================================
